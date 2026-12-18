@@ -117,6 +117,10 @@ test = [
 # scripts/release/validate_release.py). Every host can install it: hosts without a platform wheel
 # get the binary-free fallback wheel and keep the first-run fetch.
 services = ["spec-kitty-services==4.0.0rc10"]
+# The optional Charter integration: the generated client of the Charter contract, released by
+# spec-kitty-charter on GitHub Releases and listed on Core's release index. Core imports it lazily;
+# without it an established Charter reports CHARTER_CLIENT_MISSING (ADR-0007 section 3, D-3).
+charter = ["openkitty-charter-client==0.2.0rc5"]
 lint = [
     "ruff>=0.4.0",
     "mypy>=1.10.0",
@@ -301,8 +305,17 @@ exclude = [
 [tool.uv.workspace]
 members = ["packages/spec-kitty-services"]
 
+# Core's release index, consulted only for the packages assigned to it below (explicit = true), so it
+# cannot capture any other dependency's resolution. spec-kitty-events stays on PyPI until its own
+# transition moves it.
+[[tool.uv.index]]
+name = "open-kitty"
+url = "https://open-kitty.github.io/spec-kitty/simple/"
+explicit = true
+
 [tool.uv.sources]
 spec-kitty-services = { workspace = true }
+openkitty-charter-client = { index = "open-kitty" }
 
 # NOTE: pytest configuration (markers, pythonpath, testpaths, addopts) lives in
 # `pytest.ini`, which is the single source of truth. pytest reads only one
