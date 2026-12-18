@@ -38,8 +38,6 @@ def _load_uv_lock() -> dict[str, Any]:
     return tomllib.loads(_UV_LOCK.read_text(encoding="utf-8"))
 
 
-# The one sanctioned local source: the optional companion wheel (#6904), resolved from the workspace.
-_ALLOWED_UV_SOURCES: dict[str, dict[str, Any]] = {"spec-kitty-services": {"workspace": True}}
 _ALLOWED_WORKSPACE_MEMBERS = ["packages/spec-kitty-services"]
 
 
@@ -73,11 +71,66 @@ def _metadata_violations(data: dict[str, Any]) -> list[str]:
     for package in (*_SHARED_PACKAGES, _RETIRED_PACKAGE):
         if package in sources:
             failures.append(f"committed local source for {package}: {sources[package]!r}")
-    if sources != _ALLOWED_UV_SOURCES:
-        failures.append(f"[tool.uv.sources] must be exactly {_ALLOWED_UV_SOURCES!r}, found {sources!r}")
+    failures.extend(_source_violations(data))
     members = data.get("tool", {}).get("uv", {}).get("workspace", {}).get("members")
     if members != _ALLOWED_WORKSPACE_MEMBERS:
         failures.append(f"[tool.uv.workspace].members must be exactly {_ALLOWED_WORKSPACE_MEMBERS!r}, found {members!r}")
+    return failures
+
+
+def _explicit_indexes(data: dict[str, Any]) -> dict[str, str]:
+    """Name -> URL of every declared index that serves only the packages assigned to it."""
+    indexes = data.get("tool", {}).get("uv", {}).get("index", [])
+    return {index["name"]: index["url"] for index in indexes if index.get("explicit") is True}
+
+
+def _workspace_package_names(data: dict[str, Any], repo_root: Path) -> set[str]:
+    members = data.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", [])
+    names: set[str] = set()
+    for member in members:
+        member_pyproject = repo_root / member / "pyproject.toml"
+        if member_pyproject.is_file():
+            names.add(tomllib.loads(member_pyproject.read_text(encoding="utf-8"))["project"]["name"])
+    return names
+
+
+def _source_violations(data: dict[str, Any], repo_root: Path = _REPO_ROOT) -> list[str]:
+    """What a committed ``[tool.uv.sources]`` entry may do, whatever the number of entries.
+
+    A source either names a first-party workspace member or assigns a package to a declared
+    explicit index. A path, git, URL or editable source is a local override that the published
+    metadata cannot honour, so it is never committed. An index that is not explicit would be
+    consulted for every package, so a source may only name an explicit one.
+    """
+    sources = data.get("tool", {}).get("uv", {}).get("sources", {})
+    explicit = _explicit_indexes(data)
+    members = _workspace_package_names(data, repo_root)
+    failures: list[str] = []
+    for package, source in sources.items():
+        if source == {"workspace": True}:
+            if package not in members:
+                failures.append(f"workspace source for {package}, which is not a workspace member")
+        elif set(source) == {"index"}:
+            if source["index"] not in explicit:
+                failures.append(f"index source for {package} names {source['index']!r}, which is not a declared explicit index")
+        else:
+            failures.append(f"committed local or direct source for {package}: {source!r}")
+    return failures
+
+
+def _index_capture_violations(data: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+    """A package locked from an explicit index must be one the sources assign to it."""
+    explicit = _explicit_indexes(data)
+    sources = data.get("tool", {}).get("uv", {}).get("sources", {})
+    assigned: dict[str, set[str]] = {}
+    for package, source in sources.items():
+        if source.get("index") in explicit:
+            assigned.setdefault(explicit[source["index"]], set()).add(package)
+    failures: list[str] = []
+    for url in explicit.values():
+        for package in lock.get("package", []):
+            if package.get("source", {}).get("registry") == url and package["name"] not in assigned.get(url, set()):
+                failures.append(f"uv.lock resolves {package['name']} from {url}, which no source assigns to it")
     return failures
 
 
@@ -118,6 +171,47 @@ def test_published_metadata_uses_consumable_shared_dependencies() -> None:
     local_source = copy.deepcopy(data)
     local_source.setdefault("tool", {}).setdefault("uv", {}).setdefault("sources", {})["spec-kitty-tracker"] = {"path": "../spec-kitty-tracker", "editable": True}
     assert _metadata_violations(local_source)
+
+
+def test_committed_sources_are_workspace_members_or_explicit_indexes() -> None:
+    """Explicit package sourcing is allowed; local and direct overrides are not, however many sources there are."""
+    data = _load_pyproject()
+    assert _source_violations(data) == []
+
+    def with_source(package: str, source: dict[str, Any]) -> dict[str, Any]:
+        mutated = copy.deepcopy(data)
+        mutated.setdefault("tool", {}).setdefault("uv", {}).setdefault("sources", {})[package] = source
+        return mutated
+
+    assert _source_violations(with_source("some-library", {"path": "../some-library", "editable": True}))
+    assert _source_violations(with_source("some-library", {"git": "https://example.invalid/some-library"}))
+    assert _source_violations(with_source("some-library", {"workspace": True}))
+    assert _source_violations(with_source("some-library", {"index": "undeclared"}))
+
+    open_index = with_source("some-library", {"index": "open"})
+    open_index["tool"]["uv"].setdefault("index", []).append({"name": "open", "url": "https://example.invalid/simple/"})
+    assert _source_violations(open_index)
+
+    explicit_index = copy.deepcopy(open_index)
+    explicit_index["tool"]["uv"]["index"][-1]["explicit"] = True
+    assert _source_violations(explicit_index) == []
+
+
+def test_an_explicit_index_resolves_only_the_packages_assigned_to_it() -> None:
+    """Adding an index for one dependency leaves every other dependency's resolution where it was."""
+    data = _load_pyproject()
+    lock = _load_uv_lock()
+    assert _index_capture_violations(data, lock) == []
+
+    explicit = _explicit_indexes(data)
+    if not explicit:
+        pytest.skip("no explicit index is declared")
+    url = next(iter(explicit.values()))
+    captured = copy.deepcopy(lock)
+    for package in captured["package"]:
+        if package["name"] == "spec-kitty-events":
+            package["source"] = {"registry": url}
+    assert _index_capture_violations(data, captured) == ["uv.lock resolves spec-kitty-events from " + url + ", which no source assigns to it"]
 
 
 def test_shared_dependencies_use_public_pypi_ranges() -> None:
